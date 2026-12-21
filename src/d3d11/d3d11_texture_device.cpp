@@ -31,6 +31,7 @@
 #include "util_win32_compat.h"
 
 #include <limits>
+#include <list>
 #include <mutex>
 #include <random>
 #include <unordered_map>
@@ -95,12 +96,87 @@ struct TextureShare {
   SharedTextureCarrier *carrier = nullptr;
   HANDLE named_mapping = nullptr;      // the carrier, opened by its name or taken from a handle of the share
   HANDLE published_name = nullptr;     // the name this share was published under, if a name was published
+  bool registered = false;             // this process registered the Metal objects
   std::atomic<uint32_t> refcount = {0u};
 };
 
 static bool
 IsLegacySharedHandle(HANDLE hResource) {
   return (uint64_t(uintptr_t(hResource)) & legacy_handle_marker) != 0;
+}
+
+// An NT handle keeps the mapping alive, but not the Metal objects registered under the names in it.
+// Chromium releases the creating texture before it opens the handle. Keep the objects, not the resource
+// or the keyed mutex: releasing the last resource while owning the mutex must still abandon it.
+struct SharedHandleHold {
+  uint64_t id;
+  HANDLE mapping;
+  WMT::Reference<WMT::Texture> texture;
+  WMT::Reference<WMT::Texture> chroma;
+  WMT::Reference<WMT::SharedEvent> event;
+};
+
+static std::mutex holds_mutex;
+
+static std::list<SharedHandleHold> &
+SharedHandleHolds() {
+  // Do not call into Metal during process teardown.
+  static auto &holds = *new std::list<SharedHandleHold>();
+  return holds;
+}
+
+static bool
+LastMappingHandle(HANDLE mapping) {
+  struct { // PUBLIC_OBJECT_BASIC_INFORMATION
+    ULONG Attributes;
+    ACCESS_MASK GrantedAccess;
+    ULONG HandleCount;
+    ULONG PointerCount;
+    ULONG Reserved[10];
+  } info = {};
+  using Query = LONG(WINAPI *)(HANDLE, int, void *, ULONG, ULONG *);
+  static auto query = (Query)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+  return query && query(mapping, 0 /* ObjectBasicInformation */, &info, sizeof(info), nullptr) >= 0 &&
+         info.HandleCount == 1;
+}
+
+// There is no callback on CloseHandle. Reclaim on subsequent sharing operations once the hold's
+// duplicate is the only handle in any process. Release the Metal references outside the lock.
+static void
+DropUnusedSharedHandleHolds() {
+  std::list<SharedHandleHold> unused;
+  {
+    std::lock_guard<std::mutex> lock(holds_mutex);
+    auto &holds = SharedHandleHolds();
+    for (auto it = holds.begin(); it != holds.end();) {
+      auto current = it++;
+      if (LastMappingHandle(current->mapping))
+        unused.splice(unused.end(), holds, current);
+    }
+  }
+  for (auto &hold : unused)
+    CloseHandle(hold.mapping);
+}
+
+static bool
+HoldForSharedHandle(const TextureShare &share, Texture &texture, KeyedMutex *mutex) {
+  std::lock_guard<std::mutex> lock(holds_mutex);
+  auto &holds = SharedHandleHolds();
+  for (auto &hold : holds)
+    if (hold.id == share.data.share_id)
+      return true;
+  SharedHandleHold hold = {};
+  hold.id = share.data.share_id;
+  if (!DuplicateHandle(GetCurrentProcess(), share.named_mapping, GetCurrentProcess(), &hold.mapping, 0, FALSE,
+                       DUPLICATE_SAME_ACCESS))
+    return false;
+  hold.texture = texture.current()->texture();
+  if (texture.chroma)
+    hold.chroma = texture.chroma->current()->texture();
+  if (mutex)
+    hold.event = mutex->sharedEvent();
+  holds.push_back(std::move(hold));
+  return true;
 }
 
 // one share is one entry per process however its handle arrives; the entry holds the share's object open while any
@@ -438,6 +514,10 @@ public:
       share_->published_name = published;
     }
 
+    DropUnusedSharedHandleHolds();
+    if (share_->registered && !HoldForSharedHandle(*share_, *this->texture_, this->keyed_mutex_.ptr()))
+      return E_FAIL;
+
     // the caller gets a handle to the share's own object: "The duplicate handle refers to the same object as the
     // original handle" (Microsoft Learn, DuplicateHandle), which is what makes a kept handle outlive every resource
     // of the share, inheriting or being duplicated into another process as the caller asked
@@ -569,7 +649,9 @@ HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
     // uploads are flushed and waited for here
     if (auto seq = initializer.flushToWait())
       initializer.wait(seq);
+    DropUnusedSharedHandleHolds();
     Rc<TextureShare> share(new TextureShare());
+    share->registered = true;
     memcpy(share->data.tag, shared_texture_tag, sizeof(shared_texture_tag));
     share->data.share_id = MakeShareId();
     MakeUniqueSharedName(share->data.mach_port_name);
@@ -967,6 +1049,7 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
   }
   // the handle carries the share's object, so this process's entry is that object even where nothing else of the
   // share is left anywhere
+  DropUnusedSharedHandleHolds();
   return ImportShare(pDevice, JoinShare(data, hResource), riid, ppTexture);
 }
 

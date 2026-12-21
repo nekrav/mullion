@@ -5,6 +5,7 @@
 // https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiresource-getsharedhandle
 // each round, the opener opens the share and releases it again while the creator releases the share's last texture.
 #include "d3d11_test.hpp"
+#include <d3d11_1.h>
 #include <atomic>
 #include <thread>
 
@@ -17,6 +18,35 @@ main() {
                           nullptr, nullptr));
   const D3D11_TEXTURE2D_DESC desc{16, 16, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
                                   D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED};
+  // Unlike GetSharedHandle above, CreateSharedHandle returns an NT handle. Chromium drops the creating
+  // texture before opening that handle on a second device. No other resource keeps the allocation alive.
+  for (UINT mode : {D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX}) {
+    step("open a kept NT handle after releasing the last texture, mode %u", mode);
+    auto shared = desc;
+    shared.MiscFlags = mode | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    ComPtr<ID3D11Texture2D> texture;
+    CHECK(creator->CreateTexture2D(&shared, nullptr, &texture));
+    ComPtr<IDXGIResource1> resource;
+    CHECK(texture.As(&resource));
+    HANDLE handle = nullptr;
+    CHECK(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &handle));
+    resource.Reset();
+    expect(texture.Reset() == 0, "the creating texture still has references");
+    ComPtr<ID3D11Device1> device;
+    CHECK(opener.As(&device));
+    ComPtr<ID3D11Texture2D> opened;
+    HRESULT hr = device->OpenSharedResource1(handle, IID_PPV_ARGS(&opened));
+    CloseHandle(handle);
+    CHECK(hr);
+    if (mode == D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
+      ComPtr<IDXGIKeyedMutex> mutex;
+      CHECK(opened.As(&mutex));
+      HRESULT acquired = mutex->AcquireSync(0, 1000);
+      expect(acquired == S_OK, "AcquireSync returned %#lx", acquired);
+      if (acquired == S_OK)
+        CHECK(mutex->ReleaseSync(0));
+    }
+  }
   constexpr UINT rounds = 2000;
   std::atomic<UINT> opened = 0;
   for (UINT round = 0; round < rounds; round++) {
